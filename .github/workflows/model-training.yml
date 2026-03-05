@@ -1,0 +1,232 @@
+# Model Training Pipeline Workflow
+name: Model Training Pipeline
+
+on:
+  schedule:
+    # Run weekly on Sunday at 2 AM UTC
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      retrain_from_scratch:
+        description: 'Retrain from scratch'
+        required: false
+        default: 'false'
+      experiment_name:
+        description: 'MLflow experiment name'
+        required: false
+        default: 'recommendation-experiments'
+
+env:
+  PYTHON_VERSION: "3.10"
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+
+jobs:
+  # ============================================
+  # Data Validation
+  # ============================================
+  validate-data:
+    name: Validate Training Data
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install pandas numpy evidently
+
+      - name: Validate data quality
+        run: |
+          python -c "
+          import pandas as pd
+          from src.monitoring.drift import DataQualityMonitor
+          
+          # Load training data
+          df = pd.read_parquet('data/raw/training_data.parquet')
+          
+          # Run quality check
+          monitor = DataQualityMonitor()
+          report = monitor.check_quality(df)
+          
+          print(f'Quality Score: {report[\"quality_score\"]}')
+          
+          # Fail if quality is too low
+          if report['quality_score'] < 80:
+              raise Exception('Data quality too low for training')
+          "
+
+  # ============================================
+  # Train Model
+  # ============================================
+  train-model:
+    name: Train Model
+    runs-on: ubuntu-latest
+    needs: [validate-data]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Train model
+        run: |
+          python -m src.models.train \
+            --data data/raw/training_data.parquet \
+            --output data/models
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_EXPERIMENT_NAME: ${{ github.event.inputs.experiment_name || 'recommendation-experiments' }}
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model
+          path: data/models/
+
+  # ============================================
+  # Evaluate Model
+  # ============================================
+  evaluate-model:
+    name: Evaluate Model
+    runs-on: ubuntu-latest
+    needs: [train-model]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-model
+          path: data/models/
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Evaluate model
+        run: |
+          python -c "
+          import json
+          import pandas as pd
+          from src.models.classifier import PyTorchClassifier, ModelEvaluator
+          from sklearn.model_selection import train_test_split
+          
+          # Load data
+          df = pd.read_parquet('data/raw/validation_data.parquet')
+          
+          # Prepare features
+          feature_cols = [c for c in df.columns if c not in ['conversion', 'user_id', 'item_id']]
+          X = df[feature_cols].fillna(0).values
+          y = df['conversion'].values
+          
+          # Split
+          X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2)
+          
+          # Load model
+          model = PyTorchClassifier(input_dim=X_train.shape[1])
+          model.load('data/models/model.pt')
+          
+          # Evaluate
+          evaluator = ModelEvaluator()
+          y_pred = model.predict(X_test)
+          y_proba = model.predict_proba(X_test)
+          metrics = evaluator.evaluate(y_test, y_pred, y_proba)
+          
+          print(f'Metrics: {json.dumps(metrics, indent=2)}')
+          
+          # Check thresholds
+          if metrics['accuracy'] < 0.7:
+              raise Exception('Model accuracy below threshold')
+          if metrics['roc_auc'] < 0.75:
+              raise Exception('Model ROC-AUC below threshold')
+          
+          # Save metrics
+          with open('model_metrics.json', 'w') as f:
+              json.dump(metrics, f)
+          "
+
+      - name: Upload metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-metrics
+          path: model_metrics.json
+
+  # ============================================
+  # Register Model
+  # ============================================
+  register-model:
+    name: Register Model
+    runs-on: ubuntu-latest
+    needs: [evaluate-model]
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: model-*
+          merge-multiple: true
+
+      - name: Register in MLflow
+        run: |
+          python -c "
+          import mlflow
+          from mlflow.tracking import MlflowClient
+          
+          mlflow.set_tracking_uri('${{ env.MLFLOW_TRACKING_URI }}')
+          client = MlflowClient()
+          
+          # Get latest run
+          runs = client.search_runs(
+              experiment_names=['recommendation-experiments'],
+              order_by=['start_time DESC'],
+              max_results=1
+          )
+          
+          if runs:
+              run_id = runs[0].info.run_id
+              
+              # Register model
+              model_uri = f'runs:/{run_id}/model'
+              registered = mlflow.register_model(model_uri, 'recommendation_classifier')
+              
+              print(f'Registered model version: {registered.version}')
+              
+              # Transition to staging
+              client.transition_model_version_stage(
+                  name='recommendation_classifier',
+                  version=registered.version,
+                  stage='Staging'
+              )
+          "

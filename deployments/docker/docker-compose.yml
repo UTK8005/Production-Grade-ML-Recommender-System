@@ -1,0 +1,281 @@
+# Docker Compose for ML Recommendation System
+# Production-ready multi-service deployment
+
+version: '3.8'
+
+services:
+  # Main API Service
+  api:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile
+      target: production
+    container_name: ml-recommendation-api
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=production
+      - API_HOST=0.0.0.0
+      - API_PORT=8000
+      - API_WORKERS=4
+      - MODEL_PATH=/app/data/models
+      - DATABASE_URL=postgresql://mluser:mlpass@postgres:5432/recommendations
+      - REDIS_URL=redis://redis:6379/0
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - LOG_LEVEL=INFO
+      - DRIFT_DETECTION_ENABLED=true
+      - CACHE_ENABLED=true
+    volumes:
+      - ml-data:/app/data
+      - ml-logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      mlflow:
+        condition: service_started
+    networks:
+      - ml-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '1'
+          memory: 2G
+
+  # Batch Processing Service
+  batch-processor:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile
+      target: production
+    container_name: ml-batch-processor
+    environment:
+      - APP_ENV=production
+      - MODEL_PATH=/app/data/models
+      - DATABASE_URL=postgresql://mluser:mlpass@postgres:5432/recommendations
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - ml-data:/app/data
+      - ml-logs:/app/logs
+      - ../../data/raw:/app/data/raw:ro
+    depends_on:
+      - postgres
+      - api
+    networks:
+      - ml-network
+    restart: unless-stopped
+    command: >
+      python -c "
+      from src.ingestion.main import run_batch_pipeline;
+      run_batch_pipeline()
+      "
+
+  # Streaming Processor (Kafka Consumer)
+  streaming-processor:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile
+      target: production
+    container_name: ml-streaming-processor
+    environment:
+      - APP_ENV=production
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_INPUT_TOPIC=user-events
+      - KAFKA_OUTPUT_TOPIC=recommendations
+      - MODEL_PATH=/app/data/models
+    depends_on:
+      - kafka
+      - api
+    networks:
+      - ml-network
+    restart: unless-stopped
+    command: >
+      python -c "
+      from src.ingestion.main import run_streaming_pipeline;
+      run_streaming_pipeline()
+      "
+
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: ml-postgres
+    environment:
+      - POSTGRES_USER=mluser
+      - POSTGRES_PASSWORD=mlpass
+      - POSTGRES_DB=recommendations
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - ml-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mluser -d recommendations"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: ml-redis
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - ml-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # MLflow Tracking Server
+  mlflow:
+    image: python:3.10-slim
+    container_name: ml-mlflow
+    working_dir: /app
+    command: >
+      bash -c "
+      pip install mlflow &&
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:///mlflow.db
+      --default-artifact-root /app/artifacts
+      "
+    volumes:
+      - mlflow-data:/app
+    ports:
+      - "5000:5000"
+    networks:
+      - ml-network
+    restart: unless-stopped
+
+  # Kafka (for streaming)
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: ml-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT_HOST://localhost:9092,PLAINTEXT://kafka:29092
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093,PLAINTEXT://0.0.0.0:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports:
+      - "9092:9092"
+    networks:
+      - ml-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Kafka UI (optional)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: ml-kafka-ui
+    environment:
+      KAFKA_CLUSTERS_0_NAME: ml-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    ports:
+      - "8081:8080"
+    depends_on:
+      - kafka
+    networks:
+      - ml-network
+    restart: unless-stopped
+
+  # Prometheus (for monitoring)
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: ml-prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    ports:
+      - "9090:9090"
+    networks:
+      - ml-network
+    restart: unless-stopped
+
+  # Grafana (for dashboards)
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: ml-grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_INSTALL_PLUGINS=grafana-clock-panel,grafana-simple-json-datasource
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./grafana/datasources:/etc/grafana/provisioning/datasources
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - ml-network
+    restart: unless-stopped
+
+  # NGINX Reverse Proxy (optional, for production)
+  nginx:
+    image: nginx:alpine
+    container_name: ml-nginx
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - api
+    networks:
+      - ml-network
+    restart: unless-stopped
+    profiles:
+      - production
+
+networks:
+  ml-network:
+    driver: bridge
+
+volumes:
+  ml-data:
+  ml-logs:
+  postgres-data:
+  redis-data:
+  mlflow-data:
+  kafka-data:
+  prometheus-data:
+  grafana-data:

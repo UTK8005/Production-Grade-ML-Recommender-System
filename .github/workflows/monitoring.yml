@@ -1,0 +1,240 @@
+# Drift Detection & Monitoring Workflow
+name: Drift Detection & Monitoring
+
+on:
+  schedule:
+    # Run every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+env:
+  PYTHON_VERSION: "3.10"
+  DRIFT_THRESHOLD: "0.1"
+
+jobs:
+  # ============================================
+  # Data Drift Detection
+  # ============================================
+  detect-data-drift:
+    name: Detect Data Drift
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install pandas numpy evidently scipy
+
+      - name: Run drift detection
+        run: |
+          python -c "
+          import json
+          import pandas as pd
+          from src.monitoring.drift import DriftDetector
+          
+          # Load reference and current data
+          reference = pd.read_parquet('data/reference/baseline.parquet')
+          current = pd.read_parquet('data/processed/latest.parquet')
+          
+          feature_cols = ['age', 'session_duration', 'click_count']
+          
+          detector = DriftDetector(
+              reference_data=reference,
+              feature_columns=feature_cols,
+              drift_threshold=${{ env.DRIFT_THRESHOLD }}
+          )
+          
+          results = detector.detect_drift(current, method='statistical')
+          
+          print(f'Drift detected: {results[\"drift_detected\"]}')
+          print(f'Drifted columns: {results[\"drifted_columns\"]}')
+          
+          # Save results
+          with open('drift_results.json', 'w') as f:
+              json.dump(results, f, indent=2, default=str)
+          
+          # Set output for next steps
+          if results['drift_detected']:
+              print('DRIFT_DETECTED=true' >> \$GITHUB_ENV)
+          "
+
+      - name: Upload drift report
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-report
+          path: drift_results.json
+
+  # ============================================
+  # Prediction Drift Detection
+  # ============================================
+  detect-prediction-drift:
+    name: Detect Prediction Drift
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install pandas numpy
+
+      - name: Analyze prediction drift
+        run: |
+          python -c "
+          import json
+          import pandas as pd
+          from src.monitoring.drift import PredictionDriftDetector
+          
+          # Load recent predictions
+          predictions_df = pd.read_parquet('data/logs/predictions.parquet')
+          
+          detector = PredictionDriftDetector(window_size=1000)
+          
+          # Add predictions to detector
+          detector.add_predictions(
+              predictions_df['prediction'].values,
+              predictions_df['confidence'].values
+          )
+          
+          # Check confidence drift
+          confidence_drift = detector.detect_confidence_drift()
+          class_drift = detector.detect_class_imbalance_drift()
+          
+          results = {
+              'confidence_drift': confidence_drift,
+              'class_imbalance_drift': class_drift
+          }
+          
+          print(json.dumps(results, indent=2))
+          
+          with open('prediction_drift_results.json', 'w') as f:
+              json.dump(results, f, indent=2)
+          "
+
+      - name: Upload prediction drift report
+        uses: actions/upload-artifact@v4
+        with:
+          name: prediction-drift-report
+          path: prediction_drift_results.json
+
+  # ============================================
+  # Data Quality Check
+  # ============================================
+  data-quality-check:
+    name: Data Quality Check
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install pandas numpy evidently
+
+      - name: Run quality check
+        run: |
+          python -c "
+          import json
+          import pandas as pd
+          from src.monitoring.drift import DataQualityMonitor
+          
+          # Load latest data
+          df = pd.read_parquet('data/processed/latest.parquet')
+          
+          monitor = DataQualityMonitor()
+          report = monitor.check_quality(df)
+          
+          print(f'Quality Score: {report[\"quality_score\"]}')
+          print(f'Missing values: {report[\"missing_values\"]}')
+          
+          with open('quality_report.json', 'w') as f:
+              json.dump(report, f, indent=2, default=str)
+          
+          # Alert if quality is low
+          if report['quality_score'] < 80:
+              print('QUALITY_ALERT=true' >> \$GITHUB_ENV)
+          "
+
+      - name: Upload quality report
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-report
+          path: quality_report.json
+
+  # ============================================
+  # Alert & Notify
+  # ============================================
+  alert-notify:
+    name: Alert & Notify
+    runs-on: ubuntu-latest
+    needs: [detect-data-drift, detect-prediction-drift, data-quality-check]
+    if: always()
+    
+    steps:
+      - name: Download all reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-report"
+          merge-multiple: true
+
+      - name: Check for alerts
+        id: check-alerts
+        run: |
+          DRIFT_DETECTED=\$(python -c "import json; d=json.load(open('drift_results.json')); print('true' if d.get('drift_detected') else 'false')")
+          QUALITY_ALERT=\$(python -c "import json; d=json.load(open('quality_report.json')); print('true' if d.get('quality_score', 100) < 80 else 'false')")
+          
+          echo \"drift_detected=\$DRIFT_DETECTED\" >> \$GITHUB_OUTPUT
+          echo \"quality_alert=\$QUALITY_ALERT\" >> \$GITHUB_OUTPUT
+          
+          if [ "\$DRIFT_DETECTED" = "true" ] || [ "\$QUALITY_ALERT" = "true" ]; then
+              echo \"alerts_triggered=true\" >> \$GITHUB_OUTPUT
+          else
+              echo \"alerts_triggered=false\" >> \$GITHUB_OUTPUT
+          fi
+
+      - name: Send Slack notification (if alerts)
+        if: steps.check-alerts.outputs.alerts_triggered == 'true'
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "🚨 ML System Alert",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*ML System Monitoring Alert*\n\nData Drift Detected: \${{ steps.check-alerts.outputs.drift_detected }}\nQuality Alert: \${{ steps.check-alerts.outputs.quality_alert }}\n\nPlease investigate."
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Create GitHub Issue (if alerts)
+        if: steps.check-alerts.outputs.alerts_triggered == 'true'
+        uses: peter-evans/create-issue-from-file@v4
+        with:
+          title: "ML System Alert - Drift/Quality Issue Detected"
+          content-filepath: drift_results.json
+          labels: monitoring, alert, drift

@@ -1,0 +1,105 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv
+.pytest_cache/
+.coverage
+htmlcov/
+*.cover
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# MLflow
+mlruns/
+mlflow.db
+*.mlflow
+
+# Data files
+data/raw/*
+data/processed/*
+data/models/*
+data/reference/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!data/models/.gitkeep
+!data/reference/.gitkeep
+
+# Logs
+*.log
+logs/
+
+# Checkpoints
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.pb
+
+# Environment
+.env
+.env.local
+
+# Testing
+.tox/
+.nox/
+coverage.xml
+coverage.json
+.hypothesis/
+
+# Docker
+*.pid
+docker-compose.override.yml
+
+# Kubernetes
+*.kubeconfig
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Documentation
+docs/_build/
+
+# Security
+.secrets
+*.key
+*.pem
+*.crt
+
+# OS
+Thumbs.db
+.DS_Store
